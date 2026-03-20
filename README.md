@@ -1,23 +1,51 @@
 # Music Grokker
 
-Real-time music analysis from your terminal. Two tools depending on what you need:
+Real-time music analysis from your terminal. Pipe system audio (Spotify, YouTube, anything)
+directly — no DAW, no virtual cables needed on Linux.
 
-| Tool | Latency | What it does |
-|---|---|---|
-| `grokker.py` | ~93ms local + 30s Claude | Live chord/key/BPM display + streaming lead sheet |
-| `music_grokker.py` | 30s per chunk | Deep Claude-only analysis of a file or mic input |
+Two tools:
 
-Pipe system audio (Spotify, YouTube, anything) directly — no DAW, no virtual cables needed on Linux.
+| Tool | What it does |
+|---|---|
+| `grokker.py` | Live chord/key/BPM display every ~93ms + streaming lead sheet every 30s |
+| `music_grokker.py` | Deep Claude-only analysis of a file or mic input, chunk by chunk |
+
+---
+
+## How it works
+
+**Local DSP (~93ms)** — every hop, the audio buffer is run through a chromagram to detect
+the current chord and key (Krumhansl-Schmuckler algorithm), plus beat tracking for BPM.
+
+**Background analysis (every 30s)** — a separate thread:
+1. Buffers 30 seconds of audio
+2. Runs **Whisper** locally on your GPU to transcribe any vocals
+3. Snapshots the current DSP state (key, chord history, BPM)
+4. Sends the combined text summary to **Claude**, which streams back instruments, style,
+   song section, cleaned-up chords, and corrected lyrics
 
 ---
 
 ## Requirements
 
+### Python packages
+
 ```bash
-pip install anthropic sounddevice numpy rich aubio
+./run.sh --list   # handles everything automatically on first run
 ```
 
-System dependency for file decoding:
+The script creates a virtualenv, installs PyTorch with CUDA, then installs all other
+dependencies. First run takes a few minutes while PyTorch downloads (~2GB).
+
+Manual install if needed:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
+.venv/bin/pip install -r requirements.txt
+```
+
+### System dependencies
 
 ```bash
 # macOS
@@ -27,65 +55,60 @@ brew install ffmpeg
 sudo apt install ffmpeg
 ```
 
-`aubio` is optional but adds beat detection and BPM. If it won't install, everything else still works.
+ffmpeg is only needed for `--file` mode.
 
-Set your Anthropic API key:
+### API key
 
 ```bash
+# Add to ~/.bashrc or ~/.zshrc, or put in a .env file (see run.sh)
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
+The repo includes a `run.sh` that sources `~/.secret/claude-code-experiments.env`
+automatically before launching.
+
 ---
 
-## grokker.py — Hybrid real-time tool
-
-Local DSP runs every ~93ms giving you chord, key, and BPM. Claude runs in the background every 30 seconds and streams back instruments, lyrics, style, and song section into the same terminal view.
+## grokker.py — Live analysis
 
 ### System audio (Spotify, YouTube, etc.)
 
-On Linux with PulseAudio or PipeWire, a **monitor source** captures everything playing through your speakers. Find it:
+On Linux with PulseAudio/PipeWire, point the tool at the monitor source of your output
+device — this captures everything playing through your speakers.
+
+**Step 1** — find your monitor source:
 
 ```bash
-python grokker.py --list
+pactl list sources short
+# Look for something like:
+# alsa_output.pci-0000_00_1f.3.analog-stereo.monitor   PipeWire   RUNNING
 ```
 
-Output will look something like:
-
-```
-Audio input devices:
-
-  [ 0] HDA Intel PCH: ALC3204 Analog (hw:0,0)
-  [ 1] pulse
-  [ 3] Monitor of Built-in Audio Analog Stereo  ◀ monitor (use this for Spotify)
-```
-
-Start Spotify, play something, then:
+**Step 2** — set it as the default capture source:
 
 ```bash
-python grokker.py --device 3
+pactl set-default-source alsa_output.pci-0000_00_1f.3.analog-stereo.monitor
 ```
 
-If no monitor device appears, try:
+**Step 3** — find the pulse device index:
 
 ```bash
-# Check if PipeWire/PulseAudio has a monitor source
-pactl list sources short | grep monitor
+./run.sh --list
+# Look for:  [14] pulse
+```
 
-# If nothing, load a loopback module then re-run --list
-pactl load-module module-loopback
+**Step 4** — start with Spotify playing:
+
+```bash
+./run.sh --device 14
 ```
 
 ### Other input modes
 
 ```bash
-# Microphone
-python grokker.py --mic
-
-# Audio file (mp3, flac, wav, ogg, anything ffmpeg handles)
-python grokker.py --file song.mp3
-
-# Local DSP only — no Claude API calls
-python grokker.py --device 3 --no-claude
+./run.sh --mic                 # microphone
+./run.sh --file song.mp3       # audio file (any format ffmpeg handles)
+./run.sh --device 14 --no-claude   # local DSP only, no API calls
 ```
 
 ### Terminal display
@@ -97,24 +120,26 @@ python grokker.py --device 3 --no-claude
 Recent Chord Progression
 Am → F → C → G → Am → F → C → G → Em → C
 
-Claude — streaming (clip 2)…
-## Key & Chord Progression
-A minor · Am – F – C – G repeating (i–VI–III–VII)
-
+Claude — clip 2: done
 ## Instruments
 Acoustic guitar, upright bass, brushed snare, male vocals
 
 ## Style
-Folk-pop, ~124 BPM, intimate production
+Folk-pop, intimate production, around 124 BPM
 
 ## Song Section
 Verse
 
+## Chord Progression
+Am – F – C – G (i – VI – III – VII in A minor)
+
 ## Lyrics
-"Wise men say only fools rush in…"
+"Wise men say only fools rush in
+but I can't help falling in love with you"
 ```
 
-Chord and key update every ~93ms. The Claude panel updates word-by-word as it streams.
+Chord and key update every ~93ms. The Whisper transcription and Claude panel update
+every 30 seconds.
 
 ### Options
 
@@ -123,72 +148,50 @@ Chord and key update every ~93ms. The Claude panel updates word-by-word as it st
 --mic           Use default microphone
 --file PATH     Analyze an audio file
 --list          Show available input devices and exit
---no-claude     Local DSP only, skip Claude API calls
+--no-claude     Local DSP only — skip Whisper and Claude
 ```
 
 ---
 
 ## music_grokker.py — Deep file analysis
 
-Sends audio to Claude in chunks and builds a complete lead sheet. Better for analyzing a track from start to finish when you don't need real-time feedback.
+Sends audio to Claude chunk by chunk and builds a complete lead sheet. Good for analyzing
+a full track when you don't need real-time feedback.
 
 ```bash
-# Analyze a file
 python music_grokker.py song.mp3
-
-# Live microphone
 python music_grokker.py --mic
-
-# Shorter chunks (more frequent updates, higher API cost)
-python music_grokker.py song.mp3 --chunk 20
+python music_grokker.py song.mp3 --chunk 20   # 20-second chunks
 ```
 
-After processing all chunks, Claude compiles a final lead sheet with the full chord chart organized by section and complete lyrics.
+After all chunks are processed, Claude compiles a final clean lead sheet with the chord
+chart organized by section and complete lyrics.
 
 ---
 
-## How the local DSP works
+## GPU support
 
-Each 4096-sample hop (~93ms at 44100 Hz):
+Whisper runs on your NVIDIA GPU automatically if PyTorch detects CUDA. The `small` model
+transcribes 30 seconds of audio in well under a second on a modern GPU. On CPU it still
+works but takes a few seconds per clip.
 
-1. **Chroma** — FFT → bin energies mapped to 12 pitch classes
-2. **Chord** — dot product against major/minor triad templates for all 12 roots, best match wins
-3. **Key** — Krumhansl-Schmuckler algorithm: correlate accumulated chroma against major/minor key profiles, re-estimated every ~4 seconds
-4. **BPM** — aubio's onset-based beat tracker (if installed)
-
-This is algorithmic, not ML — it's fast and runs entirely offline. Chord detection is decent on music with clear harmony; it struggles with dense or highly chromatic material. The Claude layer is what gives you nuanced chord names, instrument identification, and lyrics.
-
----
-
-## How the Claude layer works
-
-A background thread accumulates 30 seconds of audio, encodes it as a base64 WAV, and sends it to `claude-opus-4-6` with the previous analysis as context. The response streams directly into the terminal panel. Each clip builds on the last so the lead sheet grows coherently over time.
-
-Audio content block format used:
-
-```python
-{
-    "type": "audio",
-    "source": {
-        "type": "base64",
-        "media_type": "audio/wav",
-        "data": "<base64>"
-    }
-}
-```
+The Whisper model is downloaded on first use (~500MB for `small`) and cached locally.
 
 ---
 
 ## Troubleshooting
 
-**No monitor device found**
-Run `pactl list sources short` and look for a source with `monitor` in the name. If you're on PipeWire and nothing shows up, `pavucontrol` lets you set recording sources manually.
+**No monitor device in `--list`**
+Run `pactl list sources short` to confirm the monitor source exists, then use
+`pactl set-default-source <name>` and point `--device` at the `pulse` entry.
 
-**aubio won't install**
-Skip it — BPM display will be absent but everything else works. On some systems `pip install aubio` needs build tools: `sudo apt install build-essential`.
+**Getting microphone feedback**
+Do not use `pactl load-module module-loopback` — that routes your mic to your speakers.
+Use the monitor source approach above instead.
 
-**Claude returns an error on audio blocks**
-Make sure your API key has access to `claude-opus-4-6`. Audio input is supported on current Claude models.
+**Whisper not using GPU**
+Check that PyTorch was installed with CUDA: `.venv/bin/python3 -c "import torch; print(torch.cuda.is_available())"`.
+If False, reinstall: `.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128`.
 
-**File mode: ffmpeg not found**
-Install ffmpeg (see Requirements above). The `--file` flag in both tools depends on it.
+**ffmpeg not found**
+Install ffmpeg (see Requirements above). Only needed for `--file` mode.
