@@ -19,10 +19,10 @@ fi
 # Install/sync dependencies if requirements.txt is newer than last install
 STAMP="$VENV/.installed"
 if [[ ! -f "$STAMP" || "$SCRIPT_DIR/requirements.txt" -nt "$STAMP" ]]; then
-    echo "Installing PyTorch (CUDA)..."
-    "$VENV/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cu128
     echo "Installing dependencies..."
     "$VENV/bin/pip" install -q -r "$SCRIPT_DIR/requirements.txt"
+    echo "Installing aubio (GCC 14 workaround)..."
+    CFLAGS="-Wno-incompatible-pointer-types" "$VENV/bin/pip" install -q aubio
     touch "$STAMP"
 fi
 

@@ -36,6 +36,61 @@ try:
 except ImportError:
     HAS_AUBIO = False
 
+# ── pure-numpy tempo detector (fallback when aubio unavailable) ─────────────
+
+class SimpleTempoDet:
+    """Onset detector using short/long energy ratio. Drop-in aubio.tempo fallback."""
+
+    def __init__(self, sr: int, hop: int):
+        self._sr = sr
+        self._hop = hop
+        self._short = 0.0   # ~180ms smoothing
+        self._long = 0.0    # ~2s smoothing
+        self._onset_frames: collections.deque = collections.deque(maxlen=32)
+        self._frame = 0
+        self._bpm = 0.0
+        self._cooldown = 0
+        self._min_interval = max(1, int(sr * 0.35 / hop))  # ~170 BPM max
+
+    def __call__(self, samples: np.ndarray) -> np.ndarray:
+        self._frame += 1
+        audio = samples.astype(np.float32) / 32768.0
+        energy = float(np.mean(audio ** 2))
+
+        self._short = 0.4 * energy + 0.6 * self._short   # ~2-3 hop window
+        self._long  = 0.05 * energy + 0.95 * self._long  # ~20 hop window
+
+        # onset: local energy spike above the long-term average
+        is_onset = (self._short > 1.4 * self._long + 1e-6
+                    and self._cooldown == 0
+                    and self._frame > 10)  # skip warmup frames
+
+        if is_onset:
+            self._onset_frames.append(self._frame)
+            # cooldown: full beat interval so we can't fire twice per beat
+            beat_frames = (int(60.0 * self._sr / (self._bpm * self._hop))
+                           if self._bpm > 0 else self._min_interval)
+            self._cooldown = max(self._min_interval, beat_frames - 1)
+
+            if len(self._onset_frames) >= 4:
+                intervals = np.diff(list(self._onset_frames))
+                med = float(np.median(intervals))
+                if med > 0:
+                    bpm = 60.0 * self._sr / (med * self._hop)
+                    while bpm > 240:
+                        bpm /= 2
+                    while bpm < 40:
+                        bpm *= 2
+                    self._bpm = bpm
+
+        if self._cooldown > 0:
+            self._cooldown -= 1
+
+        return np.array([1.0 if is_onset else 0.0])
+
+    def get_bpm(self) -> float:
+        return self._bpm
+
 # ── constants ──────────────────────────────────────────────────────────────
 
 HOP = 4096          # samples per DSP frame (~93 ms at 44100 Hz)
@@ -65,6 +120,8 @@ class State:
         self.history: collections.deque = collections.deque(maxlen=24)
         self.claude_status = "waiting for 30s buffer"
         self.claude_text = ""
+        self.af3_text = ""
+        self.af3_status = "…"
 
     # called from DSP thread
     def set_dsp(self, key, chord, bpm, beat):
@@ -82,6 +139,12 @@ class State:
             if text is not None:
                 self.claude_text = text
 
+    def set_af3(self, status, text=None):
+        with self._lock:
+            self.af3_status = status
+            if text is not None:
+                self.af3_text = text
+
     def snapshot(self):
         with self._lock:
             return dict(
@@ -89,6 +152,8 @@ class State:
                 history=list(self.history),
                 claude_status=self.claude_status,
                 claude_text=self.claude_text,
+                af3_text=self.af3_text,
+                af3_status=self.af3_status,
             )
 
 # ── DSP helpers ────────────────────────────────────────────────────────────
@@ -131,17 +196,17 @@ def best_key(acc_chroma: np.ndarray) -> str:
                 best, name = r, f"{NOTES[root]} {label}"
     return name
 
-# ── Whisper + Claude background thread ────────────────────────────────────
+# ── Audio Flamingo 2 + Claude background thread ───────────────────────────
 
-CLAUDE_SYSTEM = """\
-You are a music analyst. You will receive a text summary of a 30-second audio clip
+CLAUDE_SYSTEM_BASE = """\
+You are a music analyst. You will receive a summary of a 30-second audio clip
 extracted from a live stream (e.g. Spotify), including DSP-detected key, chords, BPM,
-and a Whisper transcript of any vocals.
+and an Audio Flamingo 2 description of the audio content.
 
 Produce a concise lead sheet update with these sections:
 
 ## Instruments
-List everything you can identify from context and the transcript.
+List everything you can identify.
 
 ## Style
 Genre, vibe, any notable production characteristics.
@@ -151,11 +216,52 @@ intro / verse / pre-chorus / chorus / bridge / solo / outro
 
 ## Chord Progression
 Clean up and annotate the raw detected chords. Use standard notation (Am, Cmaj7, G7, etc).
+"""
+
+CLAUDE_SYSTEM_WITH_LYRICS = CLAUDE_SYSTEM_BASE + """\
 
 ## Lyrics
 Clean up the Whisper transcript — fix obvious errors, add punctuation.
 If instrumental write "Instrumental".
 """
+
+AF3_MODEL_IDS = {
+    "3": "nvidia/audio-flamingo-3-hf",
+}
+
+AF3_PROMPT = (
+    "This is a 30-second clip of music. Describe: what instruments are playing, "
+    "the genre and style, the energy and mood, and any other notable musical characteristics. "
+    "Be concise."
+)
+
+
+def _load_flamingo(model_size: str = "3"):
+    from transformers import AudioFlamingo3ForConditionalGeneration, AutoProcessor
+    model_id = AF3_MODEL_IDS.get(model_size, AF3_MODEL_IDS["3"])
+    processor = AutoProcessor.from_pretrained(model_id)
+    model = AudioFlamingo3ForConditionalGeneration.from_pretrained(model_id, device_map="auto")
+    return processor, model
+
+
+def _flamingo_describe(processor, model, wav_path: str) -> str:
+    conversation = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": AF3_PROMPT},
+            {"type": "audio", "path": wav_path},
+        ],
+    }]
+    inputs = processor.apply_chat_template(
+        conversation, tokenize=True,
+        add_generation_prompt=True, return_dict=True,
+    ).to(model.device)
+    outputs = model.generate(**inputs, max_new_tokens=300)
+    return processor.batch_decode(
+        outputs[:, inputs.input_ids.shape[1]:],
+        skip_special_tokens=True,
+    )[0].strip()
+
 
 def _load_whisper(model_size: str = "small"):
     import whisper
@@ -172,16 +278,30 @@ def claude_thread(audio_q: queue.Queue, state: State, client: anthropic.Anthropi
 
 
 def _claude_thread_inner(audio_q: queue.Queue, state: State, client: anthropic.Anthropic):
+    import tempfile, wave as _wave
     sr = getattr(claude_thread, "_sr", 44100)
+    flamingo_model_size = getattr(claude_thread, "_flamingo_model", "3")
+    use_whisper = getattr(claude_thread, "_use_whisper", False)
 
-    state.set_claude("loading Whisper model…")
+    state.set_af3("loading AF3 (first run may download ~6GB)…")
     try:
-        whisper_model = _load_whisper("small")
+        af2_processor, af2_model = _load_flamingo(flamingo_model_size)
     except Exception as exc:
-        state.set_claude("Whisper load failed", text=f"ERROR: {exc}")
+        state.set_af3("load failed", text=f"ERROR: {exc}")
         return
 
-    state.set_claude("Whisper ready — buffering…")
+    whisper_model = None
+    if use_whisper:
+        state.set_claude("loading Whisper model…")
+        try:
+            whisper_model = _load_whisper("small")
+        except Exception as exc:
+            state.set_claude("Whisper load failed (continuing without lyrics)",
+                             text=f"WARNING: {exc}")
+
+    claude_system = CLAUDE_SYSTEM_WITH_LYRICS if whisper_model else CLAUDE_SYSTEM_BASE
+
+    state.set_af3("buffering…")
     previous = ""
     chunk_n = 0
 
@@ -208,30 +328,64 @@ def _claude_thread_inner(audio_q: queue.Queue, state: State, client: anthropic.A
 
         chunk_n += 1
 
-        # ── Whisper transcription ──
-        state.set_claude(f"clip {chunk_n}: transcribing with Whisper…")
+        # ── Write chunk to temp WAV for AF3 ──
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
         try:
-            import whisper as _whisper
-            # Whisper wants float32 at 16kHz
-            audio_16k = _whisper.audio.resample(audio.astype(np.float32), sr, 16000) \
-                        if sr != 16000 else audio.astype(np.float32)
-            result = whisper_model.transcribe(audio_16k, fp16=True, language="en")
-            transcript = result["text"].strip() or "(no vocals detected)"
+            import soundfile as _sf
+            _sf.write(tmp_path, audio, sr)
+        except ImportError:
+            # fallback: write raw PCM via wave module
+            import wave as _wave_mod
+            pcm = (audio * 32767).astype(np.int16)
+            with _wave_mod.open(tmp_path, "w") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+
+        # ── AF3 music description ──
+        state.set_af3(f"clip {chunk_n}: analyzing…")
+        try:
+            af2_description = _flamingo_describe(af2_processor, af2_model, tmp_path)
+            state.set_af3(f"clip {chunk_n}: done", text=af2_description)
         except Exception as exc:
-            transcript = f"(Whisper error: {exc})"
+            import traceback
+            af2_description = None
+            state.set_af3(f"clip {chunk_n}: error", text=f"ERROR:\n{traceback.format_exc()}")
+        finally:
+            import os; os.unlink(tmp_path)
+
+        # ── Optional Whisper lyrics ──
+        transcript = None
+        if whisper_model is not None:
+            state.set_claude(f"clip {chunk_n}: Whisper transcribing…")
+            try:
+                import whisper as _whisper
+                audio_16k = _whisper.audio.resample(audio.astype(np.float32), sr, 16000) \
+                            if sr != 16000 else audio.astype(np.float32)
+                result = whisper_model.transcribe(audio_16k, fp16=True, language="en")
+                transcript = result["text"].strip() or "(no vocals detected)"
+            except Exception as exc:
+                transcript = f"(Whisper error: {exc})"
 
         # ── Snapshot current DSP state ──
         snap = state.snapshot()
         history = " → ".join(snap["history"][-16:]) or "–"
         bpm_str = f"{snap['bpm']:.0f} BPM" if snap["bpm"] > 10 else "unknown BPM"
 
+        if af2_description is None:
+            continue  # error already displayed, wait for next clip
+
         summary = (
             f"Clip {chunk_n} ({total_secs:.0f}s)\n"
             f"Key (DSP): {snap['key']}\n"
             f"Chords (DSP): {history}\n"
             f"Tempo (DSP): {bpm_str}\n"
-            f"Whisper transcript: {transcript}\n"
+            f"AF3 description: {af2_description}\n"
         )
+        if transcript is not None:
+            summary += f"Whisper transcript: {transcript}\n"
 
         user_text = (
             f"Previous analysis:\n{previous[-1200:]}\n\n"
@@ -247,7 +401,7 @@ def _claude_thread_inner(audio_q: queue.Queue, state: State, client: anthropic.A
             with client.messages.stream(
                 model="claude-opus-4-6",
                 max_tokens=1024,
-                system=CLAUDE_SYSTEM,
+                system=claude_system,
                 messages=[{"role": "user", "content": user_text}],
             ) as stream:
                 for delta in stream.text_stream:
@@ -287,16 +441,27 @@ def render(snap: dict) -> Layout:
         Text(prog, style="white", no_wrap=True),
         title="Recent Chord Progression", border_style="dim"), size=3)
 
+    # ── AF3 panel ──
+    af3_body = snap["af3_text"][-600:] if snap["af3_text"] else \
+               "[dim]Waiting for first 30-second window…[/dim]"
+    af3_panel = Layout(Panel(
+        Text.from_markup(af3_body),
+        title=f"AF3 — {snap['af3_status']}",
+        border_style="blue"))
+
     # ── Claude panel ──
-    body = snap["claude_text"][-1200:] if snap["claude_text"] else \
-           "[dim]Waiting for first 30-second window…[/dim]"
+    claude_body = snap["claude_text"][-600:] if snap["claude_text"] else \
+                  "[dim]Waiting for AF3 analysis…[/dim]"
     claude_panel = Layout(Panel(
-        Text.from_markup(body),
+        Text.from_markup(claude_body),
         title=f"Claude — {snap['claude_status']}",
         border_style="magenta"))
 
+    bottom = Layout(name="bottom")
+    bottom.split_row(af3_panel, claude_panel)
+
     root = Layout()
-    root.split_column(top, prog_panel, claude_panel)
+    root.split_column(top, prog_panel, bottom)
     return root
 
 # ── audio input modes ──────────────────────────────────────────────────────
@@ -353,7 +518,12 @@ def main():
     src.add_argument("--file", metavar="PATH", help="Analyze an audio file")
     ap.add_argument("--list", action="store_true", help="List input devices and exit")
     ap.add_argument("--no-claude", action="store_true",
-                    help="Local DSP only — no Claude API calls")
+                    help="Local DSP only — no Claude/AF3 calls")
+    ap.add_argument("--flamingo-model", default="3",
+                    choices=["3"],
+                    help="Audio Flamingo model version (default: 3)")
+    ap.add_argument("--whisper", action="store_true",
+                    help="Also run Whisper for lyrics (adds Lyrics section to lead sheet)")
     args = ap.parse_args()
 
     if args.list:
@@ -389,15 +559,17 @@ def main():
     state = State()
     client = anthropic.Anthropic()
 
-    # Pass SR to claude_thread via attribute
+    # Pass config to claude_thread via attributes
     claude_thread._sr = sr  # type: ignore[attr-defined]
+    claude_thread._flamingo_model = args.flamingo_model  # type: ignore[attr-defined]
+    claude_thread._use_whisper = args.whisper  # type: ignore[attr-defined]
 
-    # ── aubio tempo detector ──
-    tempo_det = None
+    # ── tempo detector (aubio if available, otherwise pure-numpy fallback) ──
     if HAS_AUBIO:
         import aubio as _aubio
-        tempo_det = _aubio.tempo("default", win_s=HOP * 2, hop_s=HOP,
-                                 samplerate=sr)
+        tempo_det = _aubio.tempo("default", HOP * 2, HOP, sr)
+    else:
+        tempo_det = SimpleTempoDet(sr, HOP)
 
     # ── audio callback ──
     def on_audio(indata, frames, t, status):
@@ -440,14 +612,12 @@ def main():
             key = state.key
 
         # BPM
-        bpm, beat = state.bpm, False
-        if tempo_det is not None:
-            hop_f32 = hop[:HOP].astype(np.float32) \
-                      if len(hop) >= HOP \
-                      else np.pad(hop.astype(np.float32), (0, HOP - len(hop)))
-            hit = tempo_det(hop_f32 * 32767)
-            bpm = float(tempo_det.get_bpm())
-            beat = bool(hit[0] > 0)
+        hop_f32 = hop[:HOP].astype(np.float32) \
+                  if len(hop) >= HOP \
+                  else np.pad(hop.astype(np.float32), (0, HOP - len(hop)))
+        hit = tempo_det(hop_f32 * 32767)
+        bpm = float(tempo_det.get_bpm())
+        beat = bool(hit[0] > 0)
 
         state.set_dsp(key, chord, bpm, beat)
 
