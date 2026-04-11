@@ -6,9 +6,11 @@ Analyzes key, instruments, style, song sections, chord progressions,
 and lyrics from audio — streaming output as it analyzes.
 
 Usage:
-  python music_grokker.py song.mp3           # analyze a file
-  python music_grokker.py --mic              # live microphone input
-  python music_grokker.py song.flac --chunk 20   # 20-second chunks
+  python music_grokker.py song.mp3                        # analyze with Claude audio
+  python music_grokker.py --mic                           # live microphone input
+  python music_grokker.py song.flac --chunk 20            # 20-second chunks
+  python music_grokker.py song.mp3 --hybrid-net           # Hybrid-Net pre-analysis
+  python music_grokker.py song.mp3 --hybrid-net ./models  # with model weights dir
 """
 
 import anthropic
@@ -97,6 +99,51 @@ Include:
 6. Full lyrics organized by section (if applicable)
 
 Format it so a musician could sight-read from it.
+"""
+
+# ---------------------------------------------------------------------------
+# Hybrid-Net prompts (used when --hybrid-net is passed)
+# ---------------------------------------------------------------------------
+
+HYBRID_SYSTEM_PROMPT = """\
+You are an expert music analyst and lead sheet writer.
+You will receive structured musical data extracted from an audio file by
+Hybrid-Net — a specialized music information retrieval model.
+
+The data includes: BPM, key, time-stamped chord changes, song structure
+sections (intro/verse/chorus/bridge/etc.), and optionally lyrics.
+
+From this data, produce a clean, complete lead sheet.
+Include:
+
+## Key & Tempo
+State the key and BPM.
+
+## Instruments / Style
+Infer likely instrumentation and genre from the key, chord vocabulary, and
+structure. Note this is inferred — you did not hear the audio directly.
+
+## Song Structure
+List sections in order with timestamps.
+
+## Chord Chart
+Organize chords by section. Use standard notation (e.g. Cmaj7, Am7, F, G).
+Where chords repeat within a section, use bar lines or repeat signs.
+
+## Lyrics
+Include if provided in the input data. Otherwise write "Not available."
+
+---
+Be specific. Where the input data is ambiguous, make your best judgement and
+note it.
+"""
+
+HYBRID_USER_PROMPT = """\
+Here is the structured musical analysis from Hybrid-Net:
+
+{analysis}
+
+Please compile this into a complete lead sheet.
 """
 
 # ---------------------------------------------------------------------------
@@ -308,6 +355,55 @@ def run_mic_mode(client: anthropic.Anthropic, chunk_seconds: int) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Hybrid-Net mode
+# ---------------------------------------------------------------------------
+
+def run_hybrid_net_mode(
+    client: anthropic.Anthropic,
+    path: str,
+    models_dir: Optional[str],
+    device: str,
+) -> None:
+    """Analyze a file with Hybrid-Net then compile a lead sheet with Claude."""
+    from hybrid_net_analyzer import run_analysis
+
+    print(f"\nLoading: {path}")
+    print("Running Hybrid-Net analysis (this may take a while on CPU)…\n")
+
+    try:
+        structured = run_analysis(path, models_dir=models_dir, device=device)
+    except ImportError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+    except RuntimeError as e:
+        print(f"Error during Hybrid-Net analysis: {e}")
+        sys.exit(1)
+
+    print("── Hybrid-Net output ──────────────────────────────────────────────")
+    print(structured)
+    print("───────────────────────────────────────────────────────────────────\n")
+
+    print(f"\n{'━' * 64}")
+    print("  LEAD SHEET (compiled by Claude)")
+    print(f"{'━' * 64}\n")
+
+    with client.messages.stream(
+        model="claude-opus-4-6",
+        max_tokens=4096,
+        system=HYBRID_SYSTEM_PROMPT,
+        messages=[
+            {
+                "role": "user",
+                "content": HYBRID_USER_PROMPT.format(analysis=structured),
+            }
+        ],
+    ) as stream:
+        for delta in stream.text_stream:
+            print(delta, end="", flush=True)
+    print()
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -327,6 +423,23 @@ def main() -> None:
         metavar="SECONDS",
         help=f"Length of each analysis segment (default: {DEFAULT_CHUNK_SECONDS})",
     )
+    parser.add_argument(
+        "--hybrid-net",
+        nargs="?",
+        const="",           # flag present but no value
+        metavar="MODELS_DIR",
+        help=(
+            "Use Hybrid-Net for local pre-analysis before Claude compiles the "
+            "lead sheet. Optionally pass the directory containing .pth weight "
+            "files (unet.pth, beat.pth, chord.pth, segment.pth, pitch.pth). "
+            "Requires: pip install torch torchaudio librosa"
+        ),
+    )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="PyTorch device for Hybrid-Net (e.g. cpu, cuda, mps). Default: cpu",
+    )
 
     args = parser.parse_args()
 
@@ -337,12 +450,19 @@ def main() -> None:
     client = anthropic.Anthropic()
 
     if args.mic:
+        if args.hybrid_net is not None:
+            print("--hybrid-net is not supported with --mic (requires a file input)")
+            sys.exit(1)
         run_mic_mode(client, args.chunk)
     else:
         if not os.path.exists(args.file):
             print(f"File not found: {args.file}")
             sys.exit(1)
-        run_file_mode(client, args.file, args.chunk)
+        if args.hybrid_net is not None:
+            models_dir = args.hybrid_net if args.hybrid_net else None
+            run_hybrid_net_mode(client, args.file, models_dir, args.device)
+        else:
+            run_file_mode(client, args.file, args.chunk)
 
 
 if __name__ == "__main__":

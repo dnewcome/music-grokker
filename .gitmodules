@@ -1,0 +1,3 @@
+[submodule "hybrid_net"]
+	path = hybrid_net
+	url = https://github.com/DoMusic/Hybrid-Net.git

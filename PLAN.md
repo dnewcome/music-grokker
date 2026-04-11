@@ -1,5 +1,54 @@
 # Music Grokker — Plan
 
+## Add Hybrid-Net (DoMusic/Hybrid-Net)
+
+**Status:** Implemented
+
+**Goal:** Add a local model path using [DoMusic/Hybrid-Net](https://github.com/DoMusic/Hybrid-Net) as a specialized pre-analysis step. Hybrid-Net extracts structured symbolic data (chords, BPM, key, song structure) that Claude then compiles into a lead sheet.
+
+### Architecture
+
+```
+audio file → Hybrid-Net (local) → structured text → Claude (lead sheet)
+```
+
+vs. the default Claude-audio path:
+
+```
+audio chunk → Claude (audio) → lead sheet
+```
+
+### Usage
+
+```bash
+python music_grokker.py song.mp3 --hybrid-net              # random weights (no .pth files)
+python music_grokker.py song.mp3 --hybrid-net ./models     # with trained weights
+python music_grokker.py song.mp3 --hybrid-net ./models --device cuda
+```
+
+### Model weights
+
+Hybrid-Net's pre-trained weights are **not** included in the repo. Place them in a directory:
+
+| File | Model |
+|------|-------|
+| `unet.pth` | Source separation (U-Net) |
+| `beat.pth` | Beat/downbeat detection |
+| `chord.pth` | Chord recognition |
+| `segment.pth` | Structure segmentation |
+| `pitch.pth` | Melody pitch tracking |
+
+Without weights the models run with random parameters (useful for testing the pipeline only).
+
+### Notes
+
+- Requires `pip install torch torchaudio librosa`
+- Audio is re-encoded to stereo 44.1 kHz WAV before passing to Hybrid-Net
+- `get_lyrics` is not implemented in the public repo — patched to return empty
+- `--mic` mode is not supported with `--hybrid-net`
+
+---
+
 ## Replace Whisper with Audio Flamingo 2
 
 **Status:** Implemented
